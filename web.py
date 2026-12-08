@@ -17,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from starlette.background import BackgroundTask
 
-from converter import convert
+from converter import FONT_CHOICES, convert
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 log = logging.getLogger("pptx_tool.web")
@@ -87,7 +87,7 @@ progress{width:100%;height:12px;margin-top:12px;accent-color:#126449}
   <select name="image_width"><option value="607">607 px (original size)</option><option value="480">480 px</option><option value="720">720 px</option></select>
 </label>
 <label>Slide text font
-  <select name="slide_font"><option value="original">Same as slide</option><option value="georgia">Georgia</option><option value="arial">Arial</option><option value="times">Times New Roman</option><option value="verdana">Verdana</option></select>
+  <select name="slide_font"><option value="original">Same as slide</option><option value="arial">Arial</option><option value="calibri">Calibri</option><option value="cambria">Cambria</option><option value="times">Times New Roman</option><option value="georgia">Georgia</option><option value="verdana">Verdana</option><option value="opensans">Open Sans</option><option value="lato">Lato</option><option value="roboto">Roboto</option><option value="sourcesans">Source Sans 3</option><option value="montserrat">Montserrat</option><option value="garamond">EB Garamond</option></select>
 </label>
 <label>Body font size
   <select name="body_font_size"><option value="14">14 px</option><option value="17" selected>17 px</option><option value="20">20 px</option></select>
@@ -345,7 +345,7 @@ def upload_and_convert(file: UploadFile | None = File(None), upload: str | None 
         raise HTTPException(400, "Invalid output format")
     if dpi != 96:
         raise HTTPException(400, "Invalid resolution")
-    if image_width not in (480, 607, 720) or slide_font not in ("original", "arial", "georgia", "times", "verdana") or body_font_size not in (14, 17, 20):
+    if image_width not in (480, 607, 720) or slide_font not in FONT_CHOICES or body_font_size not in (14, 17, 20):
         raise HTTPException(400, "Invalid display setting")
     if not conversion_lock.acquire(blocking=False):
         raise HTTPException(503, "Another conversion is running. Please retry shortly")

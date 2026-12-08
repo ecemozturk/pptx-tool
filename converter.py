@@ -10,8 +10,8 @@ import shutil
 import signal
 import subprocess
 import tempfile
-import zipfile
 import time
+import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -29,12 +29,21 @@ article{margin:0 0 3rem}h2{font-size:1.25rem}.slide{position:relative;line-heigh
 .page-number{text-align:center;margin:1.4rem 0;color:#555;font-size:14px}
 """
 
-FONTS = {
-    "original": None,
-    "arial": "Arial,Helvetica,sans-serif",
-    "georgia": "Georgia,serif",
-    "verdana": "Verdana,Geneva,sans-serif",
-    "times": "'Times New Roman',Times,serif",
+# value: (label, font shipped in the ZIP or None, font used to measure widths, CSS fallback)
+FONT_CHOICES = {
+    "original": ("Same as slide", None, None, None),
+    "arial": ("Arial", "Liberation Sans", "Liberation Sans", "Arial,Helvetica,sans-serif"),
+    "calibri": ("Calibri", "Carlito", "Carlito", "Calibri,sans-serif"),
+    "cambria": ("Cambria", "Caladea", "Caladea", "Cambria,Georgia,serif"),
+    "times": ("Times New Roman", "Liberation Serif", "Liberation Serif", "'Times New Roman',Times,serif"),
+    "georgia": ("Georgia", None, "DejaVu Serif", "Georgia,serif"),
+    "verdana": ("Verdana", None, "DejaVu Sans", "Verdana,Geneva,sans-serif"),
+    "opensans": ("Open Sans", "Open Sans", "Open Sans", "sans-serif"),
+    "lato": ("Lato", "Lato", "Lato", "sans-serif"),
+    "roboto": ("Roboto", "Roboto", "Roboto", "sans-serif"),
+    "sourcesans": ("Source Sans 3", "Source Sans 3", "Source Sans 3", "sans-serif"),
+    "montserrat": ("Montserrat", "Montserrat", "Montserrat", "sans-serif"),
+    "garamond": ("EB Garamond", "EB Garamond", "EB Garamond", "Garamond,serif"),
 }
 
 
@@ -70,6 +79,15 @@ def _linkify_plain_text(text, new_tab):
     return "".join(parts)
 
 
+def _run_style(child, url):
+    """(bold, italic, underline, link) of a notes run or field."""
+    props = child.find(qn("a:rPr"))
+    if props is None:
+        return False, False, False, url
+    return (props.get("b") in ("1", "true"), props.get("i") in ("1", "true"),
+            props.get("u") not in (None, "none"), url)
+
+
 def _notes_html(frame, new_tab):
     if frame is None:
         return ""
@@ -77,8 +95,7 @@ def _notes_html(frame, new_tab):
     paragraphs = []
     for paragraph in frame.paragraphs:
         runs = iter(paragraph.runs)
-        parts = []
-        plain = []
+        groups = []
         for child in paragraph._element.content_children:
             url = None
             if child.tag == qn("a:r"):
@@ -87,13 +104,32 @@ def _notes_html(frame, new_tab):
                     url = _safe_url(run.hyperlink.address)
                 except KeyError:
                     pass
-            if url:
-                parts.append(_linkify_plain_text("".join(plain), new_tab))
-                plain.clear()
-                parts.append(_note_link(child.text, url, new_tab))
+            if child.tag == qn("a:br"):
+                text, style = "\n", (False, False, False, None)
             else:
-                plain.append(child.text)
-        parts.append(_linkify_plain_text("".join(plain), new_tab))
+                text, style = child.text or "", _run_style(child, url)
+            if groups and groups[-1][0] == style:
+                groups[-1][1].append(text)
+            else:
+                groups.append((style, [text]))
+        parts = []
+        for (bold, italic, underline, url), texts in groups:
+            text = "".join(texts).replace("\v", "\n")
+            if not text:
+                continue
+            piece = _note_link(text, url, new_tab) if url else _linkify_plain_text(text, new_tab)
+            if underline and not url:
+                piece = f"<u>{piece}</u>"
+            if italic:
+                piece = f"<em>{piece}</em>"
+            if bold and text.strip():
+                piece = f"<strong>{piece}</strong>"
+            parts.append(piece)
+        props = paragraph._element.find(qn("a:pPr"))
+        bullet = props.find(qn("a:buChar")) if props is not None else None
+        if bullet is not None and parts:
+            char = BULLET_MAP.get(bullet.get("char", ""), bullet.get("char", "")) if "BULLET_MAP" in globals() else bullet.get("char", "")
+            parts.insert(0, html.escape(char or "•") + " ")
         paragraphs.append("".join(parts))
     return "\n".join(paragraphs)
 
@@ -140,6 +176,66 @@ def _pdf_links(page, new_tab):
     return "".join(links)
 
 
+def _letters(text):
+    return re.sub(r"[^a-z]", "", text.lower())
+
+
+_font_files = {}
+_font_metrics = {}
+
+
+def _font_file(family, bold, italic):
+    """Path of the installed font file for a family and style, or None."""
+    key = (family, bold, italic)
+    if key not in _font_files:
+        style = " ".join(word for word, on in (("Bold", bold), ("Italic", italic)) if on) or "Regular"
+        try:
+            path = subprocess.run(["fc-match", "-f", "%{file}", f"{family}:style={style}"],
+                                  capture_output=True, text=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            path = ""
+        _font_files[key] = path if path and _letters(family) in _letters(Path(path).name) else None
+    return _font_files[key]
+
+
+def _metrics(family, bold, italic):
+    """(cmap, advance widths, units per em) of a font, used to measure text widths."""
+    key = (family, bold, italic)
+    if key not in _font_metrics:
+        value = None
+        path = _font_file(family, bold, italic)
+        if path:
+            try:
+                from fontTools.ttLib import TTFont
+                font = TTFont(path, lazy=True)
+                value = (font.getBestCmap() or {}, font["hmtx"].metrics, font["head"].unitsPerEm)
+            except Exception:
+                log.warning("could not read font metrics from %s", path, exc_info=True)
+        _font_metrics[key] = value
+    return _font_metrics[key]
+
+
+def _text_width(text, size, metrics):
+    cmap, advances, units = metrics
+    fallback = advances.get(cmap.get(ord("n"), ""), (units // 2, 0))[0]
+    return size * sum(advances.get(cmap.get(ord(char), ""), (fallback, 0))[0] for char in text) / units
+
+
+def _embed_fonts(used, destination):
+    """Copy the fonts used by the slide text next to the pages and return @font-face rules."""
+    rules = []
+    for family, bold, italic in sorted(used):
+        path = _font_file(family, bold, italic)
+        if not path:
+            continue
+        name = "font-" + Path(path).name
+        shutil.copyfile(path, destination / name)
+        rules.append(f"@font-face{{font-family:'Slide {family}';src:url({name});"
+                     f"font-weight:{'bold' if bold else 'normal'};font-style:{'italic' if italic else 'normal'}}}")
+    log.info("stage=embed_fonts files=%d", len(rules))
+    return "".join(rules)
+
+
 # Fonts LibreOffice renders with on the server, mapped back to the deck's own fonts for the HTML.
 FONT_NAMES = {
     "carlito": "Calibri,Carlito,sans-serif",
@@ -150,8 +246,6 @@ FONT_NAMES = {
     "dejavusans": "Verdana,'DejaVu Sans',sans-serif",
     "dejavuserif": "Georgia,'DejaVu Serif',serif",
 }
-
-
 EMBED_FAMILIES = {
     "carlito": "Carlito", "caladea": "Caladea",
     "liberationserif": "Liberation Serif", "liberationsans": "Liberation Sans",
@@ -159,33 +253,12 @@ EMBED_FAMILIES = {
 }
 
 
-def _embed_fonts(used, destination):
-    """Copy the fonts used by the slide text next to the pages and return @font-face rules."""
-    rules = []
-    for key, bold, italic in sorted(used):
-        family = EMBED_FAMILIES[key]
-        style = " ".join(word for word, on in (("Bold", bold), ("Italic", italic)) if on) or "Regular"
-        try:
-            path = subprocess.run(["fc-match", "-f", "%{file}", f"{family}:style={style}"],
-                                  capture_output=True, text=True, timeout=10).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if not path or key not in re.sub(r"[^a-z]", "", Path(path).name.lower()):
-            continue
-        name = "font-" + Path(path).name
-        shutil.copyfile(path, destination / name)
-        rules.append(f"@font-face{{font-family:'Slide {family}';src:url({name});"
-                     f"font-weight:{'bold' if bold else 'normal'};font-style:{'italic' if italic else 'normal'}}}")
-    log.info("stage=embed_fonts files=%d", len(rules))
-    return "".join(rules)
-
-
-def _css_family(span, used=None):
+def _original_family(span, bold, italic, used):
     name = re.sub(r"^[A-Z]{6}\+", "", span["font"]).split("-")[0].split(",")[0]
-    key = re.sub(r"[^a-z]", "", name.lower())
+    key = _letters(name)
     known = FONT_NAMES.get(key)
-    if known and used is not None and key in EMBED_FAMILIES:
-        used.add((key, bool(span["flags"] & 16), bool(span["flags"] & 2)))
+    if known and key in EMBED_FAMILIES:
+        used.add((EMBED_FAMILIES[key], bold, italic))
         return f"'Slide {EMBED_FAMILIES[key]}',{known}"
     if known:
         return known
@@ -235,8 +308,9 @@ def _plain_bullets(source, target):
     return replaced
 
 
-def _slide_text_layer(page, used=None):
+def _slide_text_layer(page, slide_font, used):
     """Copy the slide's PDF text into positioned HTML spans."""
+    label, shipped, measure, fallback = FONT_CHOICES[slide_font]
     parts = []
     width, height = page.rect.width, page.rect.height
     flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
@@ -244,20 +318,33 @@ def _slide_text_layer(page, used=None):
         for line in block.get("lines", []):
             cos, sin = line["dir"]
             angle = math.degrees(math.atan2(sin, cos))
+            rotated = abs(angle) > 0.05
             rotate = (f"transform-origin:0 0;transform:rotate({angle:.3f}deg) translateY(-.8em);"
-                      if abs(angle) > 0.05 else "")
+                      if rotated else "")
             for span in line["spans"]:
-                label = span["text"]
-                if not label.strip():
+                text = span["text"]
+                if not text.strip():
                     continue
                 x, y = span["origin"]
-                font = _css_family(span, used)
-                weight = "bold" if span["flags"] & 16 else "normal"
-                style = "italic" if span["flags"] & 2 else "normal"
+                bold, italic = bool(span["flags"] & 16), bool(span["flags"] & 2)
+                size = span["size"]
+                if slide_font == "original":
+                    font = _original_family(span, bold, italic, used)
+                else:
+                    font = f"'Slide {shipped}',{fallback}" if shipped else fallback
+                    if shipped:
+                        used.add((shipped, bold, italic))
+                    metrics = None if rotated else _metrics(measure, bold, italic)
+                    target = span["bbox"][2] - span["bbox"][0]
+                    if metrics and target > 0:
+                        natural = _text_width(text, size, metrics)
+                        if natural > target:
+                            size *= max(0.5, target / natural)
                 parts.append(
                     f'<span style="left:{100*x/width:.5f}%;top:{100*y/height:.5f}%;{rotate}'
-                    f'font:{style} {weight} {100*span["size"]/width:.5f}cqw {font};'
-                    f'color:#{span["color"]:06x}">{html.escape(label)}</span>'
+                    f'font:{"italic" if italic else "normal"} {"bold" if bold else "normal"} '
+                    f'{100*size/width:.5f}cqw {font};'
+                    f'color:#{span["color"]:06x}">{html.escape(text)}</span>'
                 )
     return "".join(parts)
 
@@ -313,7 +400,7 @@ def _pdf_from_libreoffice(office, source, temp):
 
 
 def convert(source: Path, destination: Path, *, dpi: int = 144, new_tab: bool = True,
-            legacy: bool = False, image_width: int = 607, slide_font: str = "georgia",
+            legacy: bool = False, image_width: int = 607, slide_font: str = "original",
             body_font_size: int = 17, create_index: bool = False, progress=None):
     report = progress or (lambda *args: None)
     source = source.resolve()
@@ -321,7 +408,7 @@ def convert(source: Path, destination: Path, *, dpi: int = 144, new_tab: bool = 
         raise ValueError("Input must be an existing .pptx file")
     if not 72 <= dpi <= 300:
         raise ValueError("DPI must be between 72 and 300")
-    if image_width not in (480, 607, 720) or slide_font not in FONTS or body_font_size not in (14, 17, 20):
+    if image_width not in (480, 607, 720) or slide_font not in FONT_CHOICES or body_font_size not in (14, 17, 20):
         raise ValueError("Invalid display setting")
     office = shutil.which("libreoffice") or shutil.which("soffice")
     if not office:
@@ -356,7 +443,7 @@ def convert(source: Path, destination: Path, *, dpi: int = 144, new_tab: bool = 
                     t0 = time.monotonic()
                     png_name = f"background{index}.png" if legacy else f"slide-{index:03}.png"
                     pdf_links = _pdf_links(page, new_tab) if legacy else ""
-                    text_layer = _slide_text_layer(page, used_fonts if slide_font == "original" else None) if legacy else ""
+                    text_layer = _slide_text_layer(page, slide_font, used_fonts) if legacy else ""
                     t1 = time.monotonic()
                     raster[index - 1].get_pixmap(matrix=fitz.Matrix(dpi / 72, dpi / 72),
                                                  alpha=False).save(destination / png_name)
@@ -372,11 +459,10 @@ def convert(source: Path, destination: Path, *, dpi: int = 144, new_tab: bool = 
                 if raster is not pdf:
                     raster.close()
     if legacy:
-        override = "" if slide_font == "original" else f";font-family:{FONTS[slide_font]}!important"
         style = _embed_fonts(used_fonts, destination) + STYLE + (
             f'body{{font-family:Arial,sans-serif;font-size:{body_font_size}px;max-width:{max(745, image_width+40)}px;margin:29px auto;padding:0 13px}}'
             f'.slide{{container-type:inline-size;width:min({image_width}px,100%);margin:auto}}'
-            f'.slide span{{position:absolute;white-space:pre;transform:translateY(-.8em){override}}}'
+            f'.slide span{{position:absolute;white-space:pre;transform:translateY(-.8em)}}'
             f'.notes{{font-size:{body_font_size}px;line-height:1.3;margin-top:30px}}'
         )
         for index, body in enumerate(pages, 1):
