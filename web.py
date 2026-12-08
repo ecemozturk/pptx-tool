@@ -1,6 +1,9 @@
 """Browser interface for the PPTX to HTML converter."""
 
+import faulthandler
+import logging
 import shutil
+import sys
 import tempfile
 import threading
 import zipfile
@@ -16,9 +19,14 @@ from starlette.background import BackgroundTask
 
 from converter import convert
 
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+log = logging.getLogger("pptx_tool.web")
+
 app = FastAPI(title="PPTX to HTML")
-app.add_middleware(CORSMiddleware, allow_origins=["https://ecemozturk.github.io"], allow_methods=["POST", "PUT", "DELETE"])
+app.add_middleware(CORSMiddleware, allow_origins=["https://ecemozturk.github.io"], allow_methods=["GET", "POST", "PUT", "DELETE"])
 conversion_lock = threading.Lock()
+progress = {}
+MAX_CONVERSION_SECONDS = 600
 uploads_lock = threading.Lock()
 uploads = {}
 MAX_UPLOAD = 200 * 1024 * 1024
@@ -79,7 +87,7 @@ progress{width:100%;height:12px;margin-top:12px;accent-color:#126449}
   <select name="image_width"><option value="607">607 px (original size)</option><option value="480">480 px</option><option value="720">720 px</option></select>
 </label>
 <label>Slide text font
-  <select name="slide_font"><option value="georgia">Georgia</option><option value="arial">Arial</option><option value="times">Times New Roman</option><option value="verdana">Verdana</option></select>
+  <select name="slide_font"><option value="original">Same as slide</option><option value="georgia">Georgia</option><option value="arial">Arial</option><option value="times">Times New Roman</option><option value="verdana">Verdana</option></select>
 </label>
 <label>Body font size
   <select name="body_font_size"><option value="14">14 px</option><option value="17" selected>17 px</option><option value="20">20 px</option></select>
@@ -182,6 +190,40 @@ async function uploadInChunks(selected, apiBase) {
   }
 }
 
+function formatSeconds(s) {
+  s = Math.max(0, Math.round(s));
+  return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s';
+}
+
+function watchProgress(apiBase, job) {
+  let stopped = false;
+  let first = null;
+  async function tick() {
+    if (stopped) return;
+    try {
+      const response = await fetch(new URL('/progress/' + job, apiBase));
+      if (response.ok && !stopped) {
+        const p = await response.json();
+        const elapsed = ' (' + formatSeconds(p.elapsed) + ' elapsed)';
+        if (p.stage === 'slides' && p.total) {
+          if (first == null) first = p;
+          const rate = p.done > first.done ? (p.elapsed - first.elapsed) / (p.done - first.done) : null;
+          const eta = rate ? ' · about ' + formatSeconds(rate * (p.total - p.done)) + ' left' : '';
+          showProgress('Rendering slide ' + Math.min(p.done + 1, p.total) + ' of ' + p.total + eta + elapsed,
+                       100 * p.done / p.total);
+        } else if (p.stage === 'packaging') {
+          showProgress('Packaging the ZIP…' + elapsed, 100);
+        } else {
+          showProgress('Preparing slides with LibreOffice, usually 15–30 s' + elapsed, null);
+        }
+      }
+    } catch (error) {}
+    if (!stopped) setTimeout(tick, 1500);
+  }
+  setTimeout(tick, 800);
+  return {stop() { stopped = true; }};
+}
+
 form.addEventListener('submit', async event => {
   event.preventDefault();
   if (button.disabled || !validateFile()) return;
@@ -196,8 +238,13 @@ form.addEventListener('submit', async event => {
   try {
     const upload = await uploadInChunks(selected, window.location.origin);
     body.set('upload', upload);
+    const job = crypto.randomUUID().replace(/-/g, '');
+    body.set('job', job);
     showProgress('Converting slides and notes…', null);
-    const response = await fetch(new URL('/convert', window.location.origin), {method: 'POST', body});
+    const poll = watchProgress(window.location.origin, job);
+    let response;
+    try { response = await fetch(new URL('/convert', window.location.origin), {method: 'POST', body}); }
+    finally { poll.stop(); }
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
       throw new Error(typeof data.detail === 'string' ? data.detail : 'Conversion failed. Try again.');
@@ -278,22 +325,42 @@ def cancel_upload(upload: str):
     return {"cancelled": True}
 
 
+@app.get("/progress/{job}")
+def get_progress(job: str):
+    entry = progress.get(job)
+    if not entry:
+        raise HTTPException(404, "Unknown conversion")
+    return {"stage": entry["stage"], "done": entry["done"], "total": entry["total"],
+            "elapsed": round(time.monotonic() - entry["started"], 1)}
+
+
 @app.post("/convert")
 def upload_and_convert(file: UploadFile | None = File(None), upload: str | None = Form(None), dpi: int = Form(96),
                        new_tab: bool = Form(False), format: str = Form("legacy"),
-                       image_width: int = Form(607), slide_font: str = Form("georgia"),
-                       body_font_size: int = Form(17), create_index: bool = Form(False)):
+                       image_width: int = Form(607), slide_font: str = Form("original"),
+                       body_font_size: int = Form(17), create_index: bool = Form(False), job: str | None = Form(None)):
     if not upload and (not file or not file.filename or Path(file.filename).suffix.lower() != ".pptx"):
         raise HTTPException(400, "Please upload a .pptx file")
     if format not in ("legacy", "standard"):
         raise HTTPException(400, "Invalid output format")
     if dpi != 96:
         raise HTTPException(400, "Invalid resolution")
-    if image_width not in (480, 607, 720) or slide_font not in ("arial", "georgia", "times", "verdana") or body_font_size not in (14, 17, 20):
+    if image_width not in (480, 607, 720) or slide_font not in ("original", "arial", "georgia", "times", "verdana") or body_font_size not in (14, 17, 20):
         raise HTTPException(400, "Invalid display setting")
     if not conversion_lock.acquire(blocking=False):
         raise HTTPException(503, "Another conversion is running. Please retry shortly")
     temp = Path(tempfile.mkdtemp(prefix="pptx-to-html-"))
+    started = time.monotonic()
+    job = job if job and re.fullmatch(r"[0-9a-f]{32}", job) else None
+
+    def report(stage, done, total):
+        if time.monotonic() - started > MAX_CONVERSION_SECONDS:
+            raise RuntimeError("Conversion is taking too long")
+        if job:
+            progress[job] = {"stage": stage, "done": done, "total": total, "started": started}
+
+    report("starting", 0, 0)
+    faulthandler.dump_traceback_later(120, repeat=True, file=sys.stderr)
     try:
         if upload:
             with uploads_lock:
@@ -320,6 +387,7 @@ def upload_and_convert(file: UploadFile | None = File(None), upload: str | None 
                     if total > MAX_UPLOAD:
                         raise HTTPException(413, "PPTX exceeds the 200 MB limit")
                     output.write(chunk)
+        log.info("stage=received file=%s size_mb=%.1f", safe_stem, source.stat().st_size / 1e6)
         if not zipfile.is_zipfile(source):
             raise HTTPException(400, "The file is not a valid PPTX")
         with zipfile.ZipFile(source) as archive:
@@ -331,11 +399,14 @@ def upload_and_convert(file: UploadFile | None = File(None), upload: str | None 
         output_dir = temp / "output"
         convert(source, output_dir, dpi=dpi, new_tab=new_tab, legacy=format == "legacy",
                 image_width=image_width, slide_font=slide_font, body_font_size=body_font_size,
-                create_index=create_index)
+                create_index=create_index, progress=report)
+        report("packaging", 1, 1)
+        log.info("stage=convert_done seconds=%.1f", time.monotonic() - started)
         bundle = temp / "converted.zip"
         with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
             for item in sorted(output_dir.iterdir()):
                 archive.write(item, item.name)
+        log.info("stage=zip_done zip_mb=%.1f total_seconds=%.1f", bundle.stat().st_size / 1e6, time.monotonic() - started)
         return FileResponse(bundle, media_type="application/zip",
                             filename="converted-slides.zip",
                             background=BackgroundTask(shutil.rmtree, temp, ignore_errors=True))
@@ -343,7 +414,10 @@ def upload_and_convert(file: UploadFile | None = File(None), upload: str | None 
         shutil.rmtree(temp, ignore_errors=True)
         raise
     except Exception as error:
+        log.exception("stage=failed seconds=%.1f", time.monotonic() - started)
         shutil.rmtree(temp, ignore_errors=True)
         raise HTTPException(500, "Conversion failed. Check that the presentation opens normally in PowerPoint") from error
     finally:
+        faulthandler.cancel_dump_traceback_later()
+        progress.pop(job, None)
         conversion_lock.release()
