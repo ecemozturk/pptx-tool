@@ -88,50 +88,97 @@ def _run_style(child, url):
             props.get("u") not in (None, "none"), url)
 
 
+def _paragraph_html(paragraph, new_tab):
+    runs = iter(paragraph.runs)
+    groups = []
+    for child in paragraph._element.content_children:
+        url = None
+        if child.tag == qn("a:r"):
+            run = next(runs)
+            try:
+                url = _safe_url(run.hyperlink.address)
+            except KeyError:
+                pass
+        if child.tag == qn("a:br"):
+            text, style = "\n", (False, False, False, None)
+        else:
+            text, style = child.text or "", _run_style(child, url)
+        if groups and groups[-1][0] == style:
+            groups[-1][1].append(text)
+        else:
+            groups.append((style, [text]))
+    parts = []
+    for (bold, italic, underline, url), texts in groups:
+        text = "".join(texts).replace("\v", "\n")
+        if not text:
+            continue
+        piece = _note_link(text, url, new_tab) if url else _linkify_plain_text(text, new_tab)
+        if underline and not url:
+            piece = f"<u>{piece}</u>"
+        if italic:
+            piece = f"<em>{piece}</em>"
+        if bold and text.strip():
+            piece = f"<strong>{piece}</strong>"
+        parts.append(piece)
+    return "".join(parts)
+
+
+_NUMBER_STYLES = {"alphaLc": "a", "alphaUc": "A", "romanLc": "i", "romanUc": "I"}
+
+
+def _list_marker(kind, number):
+    if kind in ("a", "A"):
+        letter = chr(ord("a") + (number - 1) % 26)
+        return letter.upper() if kind == "A" else letter
+    if kind in ("i", "I"):
+        values = ((10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"))
+        out, rest = "", number
+        for value, digits in values:
+            while rest >= value:
+                out, rest = out + digits, rest - value
+        return out.upper() if kind == "I" else out
+    return str(number)
+
+
 def _notes_html(frame, new_tab):
     if frame is None:
         return ""
 
-    paragraphs = []
+    out = []
+    counters = {}
     for paragraph in frame.paragraphs:
-        runs = iter(paragraph.runs)
-        groups = []
-        for child in paragraph._element.content_children:
-            url = None
-            if child.tag == qn("a:r"):
-                run = next(runs)
-                try:
-                    url = _safe_url(run.hyperlink.address)
-                except KeyError:
-                    pass
-            if child.tag == qn("a:br"):
-                text, style = "\n", (False, False, False, None)
-            else:
-                text, style = child.text or "", _run_style(child, url)
-            if groups and groups[-1][0] == style:
-                groups[-1][1].append(text)
-            else:
-                groups.append((style, [text]))
-        parts = []
-        for (bold, italic, underline, url), texts in groups:
-            text = "".join(texts).replace("\v", "\n")
-            if not text:
-                continue
-            piece = _note_link(text, url, new_tab) if url else _linkify_plain_text(text, new_tab)
-            if underline and not url:
-                piece = f"<u>{piece}</u>"
-            if italic:
-                piece = f"<em>{piece}</em>"
-            if bold and text.strip():
-                piece = f"<strong>{piece}</strong>"
-            parts.append(piece)
+        body = _paragraph_html(paragraph, new_tab)
         props = paragraph._element.find(qn("a:pPr"))
+        level = int(props.get("lvl", "0")) if props is not None else 0
         bullet = props.find(qn("a:buChar")) if props is not None else None
-        if bullet is not None and parts:
-            char = BULLET_MAP.get(bullet.get("char", ""), bullet.get("char", "")) if "BULLET_MAP" in globals() else bullet.get("char", "")
-            parts.insert(0, html.escape(char or "•") + " ")
-        paragraphs.append("".join(parts))
-    return "\n".join(paragraphs)
+        number = props.find(qn("a:buAutoNum")) if props is not None else None
+        if props is not None and props.find(qn("a:buNone")) is not None:
+            bullet = number = None
+        marker = None
+        if body and number is not None:
+            scheme = number.get("type", "arabicPeriod")
+            key = (level, scheme)
+            counters[key] = counters.get(key, int(number.get("startAt", "1")) - 1) + 1
+            kind = next((v for k, v in _NUMBER_STYLES.items() if scheme.startswith(k)), "1")
+            label = _list_marker(kind, counters[key])
+            if scheme.endswith("ParenBoth"):
+                label = f"({label})"
+            elif scheme.endswith("ParenR"):
+                label += ")"
+            else:
+                label += "."
+            marker = label
+        else:
+            counters = {key: value for key, value in counters.items() if key[0] < level}
+            if body and bullet is not None:
+                char = bullet.get("char", "") or "•"
+                marker = BULLET_MAP.get(char, "•" if ord(char[0]) >= 0xF000 else char)
+        if marker is not None:
+            out.append(f'<span style="display:block;padding-left:{1.6 * (level + 1):.1f}em;text-indent:-1.2em">'
+                       f'{html.escape(marker)}  {body}</span>')
+        else:
+            out.append(f'<span style="display:block">{body or chr(160)}</span>')
+    return "".join(out)
 
 
 def _shape_links(slide, width, height, new_tab):
@@ -245,11 +292,14 @@ FONT_NAMES = {
     "liberationmono": "'Courier New',Courier,monospace",
     "dejavusans": "Verdana,'DejaVu Sans',sans-serif",
     "dejavuserif": "Georgia,'DejaVu Serif',serif",
+    "urwgothic": "'Century Gothic','URW Gothic',sans-serif",
+    "urwbookman": "'Bookman Old Style','URW Bookman',serif",
 }
 EMBED_FAMILIES = {
     "carlito": "Carlito", "caladea": "Caladea",
     "liberationserif": "Liberation Serif", "liberationsans": "Liberation Sans",
     "liberationmono": "Liberation Mono", "dejavusans": "DejaVu Sans", "dejavuserif": "DejaVu Serif",
+    "urwgothic": "URW Gothic", "urwbookman": "URW Bookman",
 }
 
 
