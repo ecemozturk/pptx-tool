@@ -369,7 +369,7 @@ def _slide_text_layer(page, slide_font, used):
             cos, sin = line["dir"]
             angle = math.degrees(math.atan2(sin, cos))
             rotated = abs(angle) > 0.05
-            rotate = (f"transform-origin:0 0;transform:rotate({angle:.3f}deg) translateY(-.8em);"
+            rotate = (f"transform-origin:0 0;transform:rotate({angle:.3f}deg) translateY(-1em);"
                       if rotated else "")
             for span in line["spans"]:
                 text = span["text"]
@@ -393,7 +393,7 @@ def _slide_text_layer(page, slide_font, used):
                 parts.append(
                     f'<span style="left:{100*x/width:.5f}%;top:{100*y/height:.5f}%;{rotate}'
                     f'font:{"italic" if italic else "normal"} {"bold" if bold else "normal"} '
-                    f'{100*size/width:.5f}cqw {font};'
+                    f'{100*size/width:.5f}cqw/0 {font};'
                     f'color:#{span["color"]:06x}">{html.escape(text)}</span>'
                 )
     return "".join(parts)
@@ -512,7 +512,8 @@ def convert(source: Path, destination: Path, *, dpi: int = 144, new_tab: bool = 
         style = _embed_fonts(used_fonts, destination) + STYLE + (
             f'body{{font-family:Arial,sans-serif;font-size:{body_font_size}px;max-width:{max(745, image_width+40)}px;margin:29px auto;padding:0 13px}}'
             f'.slide{{container-type:inline-size;width:min({image_width}px,100%);margin:auto}}'
-            f'.slide span{{position:absolute;white-space:pre;transform:translateY(-.8em)}}'
+            f'.slide span{{position:absolute;white-space:pre;transform:translateY(-1em)}}'
+            '.slide span::before{content:"";display:inline-block;height:1em}'
             f'.notes{{font-size:{body_font_size}px;line-height:1.3;margin-top:30px}}'
         )
         for index, body in enumerate(pages, 1):
