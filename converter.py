@@ -56,7 +56,9 @@ def _safe_url(value):
     return value if parsed.scheme.lower() in ("http", "https", "mailto") else None
 
 
-URL_PATTERN = re.compile(r"(?:https?://|mailto:)[^\s<>\"']+", re.IGNORECASE)
+EMAIL = r"(?<![\w.%+/@-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
+URL_PATTERN = re.compile(r"(?:https?://|mailto:)[^\s<>\"']+|" + EMAIL, re.IGNORECASE)
+EMAIL_PATTERN = re.compile(EMAIL)
 
 
 def _note_link(label, url, new_tab):
@@ -70,7 +72,9 @@ def _linkify_plain_text(text, new_tab):
     for match in URL_PATTERN.finditer(text):
         url = match.group().rstrip(".,;:!?)")
         parts.append(html.escape(text[cursor:match.start()]))
-        if _safe_url(url):
+        if "://" not in url and not url.lower().startswith("mailto:"):
+            parts.append(_note_link(url, "mailto:" + url, new_tab))
+        elif _safe_url(url):
             parts.append(_note_link(url, url, new_tab))
         else:
             parts.append(html.escape(url))
@@ -217,6 +221,18 @@ def _pdf_links(page, new_tab):
         address = html.escape(url, quote=True)
         links.append(
             f'<a href="{address}"{target} aria-label="Open {address}" '
+            f'style="left:{100*box.x0/width:.5f}%;top:{100*box.y0/height:.5f}%;'
+            f'width:{100*box.width/width:.5f}%;height:{100*box.height/height:.5f}%"></a>'
+        )
+    linked = [link["from"] for link in page.get_links()]
+    for word in page.get_text("words"):
+        box = fitz.Rect(word[:4]) & page.rect
+        match = EMAIL_PATTERN.search(word[4])
+        if not match or box.is_empty or any(box.intersects(other) for other in linked):
+            continue
+        address = html.escape("mailto:" + match.group(), quote=True)
+        links.append(
+            f'<a href="{address}"{target} aria-label="Email {html.escape(match.group(), quote=True)}" '
             f'style="left:{100*box.x0/width:.5f}%;top:{100*box.y0/height:.5f}%;'
             f'width:{100*box.width/width:.5f}%;height:{100*box.height/height:.5f}%"></a>'
         )
